@@ -1,0 +1,228 @@
+#!/usr/bin/env -S uv run --script --python 3.10
+# /// script
+# dependencies = [
+#     "torch==2.6.0",
+#     "torchvision==0.21.0", 
+#     "transformers==4.48.3",
+#     "tokenizers==0.21.0",
+#     "sentencepiece==0.1.99",
+#     "accelerate==1.6.0",
+#     "peft>=0.10.0,<0.14.0",
+#     "pillow",
+#     "numpy==1.26.4",
+#     "einops==0.6.1",
+#     "einops-exts==0.0.4",
+#     "timm==1.0.15",
+#     "safetensors>=0.4.3"
+# ]
+# ///
+"""
+FastVLM Image Classification Tool
+Standalone uv script for image classification using FastVLM models.
+"""
+import argparse
+import urllib.request
+import zipfile
+import sys
+from pathlib import Path
+
+import torch
+from PIL import Image
+
+# Add the ml-fastvlm directory to Python path
+SCRIPT_DIR = Path(__file__).parent
+ML_FASTVLM_DIR = SCRIPT_DIR / "ml-fastvlm-backup"
+sys.path.insert(0, str(ML_FASTVLM_DIR))
+
+from llava.utils import disable_torch_init
+from llava.conversation import conv_templates
+from llava.model.builder import load_pretrained_model
+from llava.mm_utils import tokenizer_image_token, process_images, get_model_name_from_path
+from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
+
+
+# Model download URLs
+MODELS = {
+    "0.5b_stage2": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_0.5b_stage2.zip",
+    "0.5b_stage3": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_0.5b_stage3.zip",
+    "1.5b_stage2": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_1.5b_stage2.zip",
+    "1.5b_stage3": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_1.5b_stage3.zip",
+    "7b_stage2": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_7b_stage2.zip",
+    "7b_stage3": "https://ml-site.cdn-apple.com/datasets/fastvlm/llava-fastvithd_7b_stage3.zip",
+}
+
+# Default model cache directory
+DEFAULT_MODEL_DIR = Path.home() / ".cache" / "fastvlm"
+
+
+def download_model(model_name="0.5b_stage3"):
+    """Download and extract a FastVLM model."""
+    if model_name not in MODELS:
+        print(f"❌ Unknown model: {model_name}")
+        print(f"Available models: {', '.join(MODELS.keys())}")
+        return None
+    
+    model_dir = DEFAULT_MODEL_DIR / f"llava-fastvithd_{model_name}"
+    if model_dir.exists():
+        print(f"✅ Model {model_name} already downloaded at: {model_dir}")
+        return model_dir
+    
+    # Create cache directory
+    DEFAULT_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    
+    model_url = MODELS[model_name]
+    zip_path = DEFAULT_MODEL_DIR / f"llava-fastvithd_{model_name}.zip"
+    
+    print(f"📥 Downloading FastVLM {model_name} model...")
+    print(f"URL: {model_url}")
+    
+    # Download with progress
+    def progress_hook(block_num, block_size, total_size):
+        downloaded = block_num * block_size
+        if total_size > 0:
+            percent = min(100, (downloaded * 100) // total_size)
+            mb_downloaded = downloaded / (1024 * 1024)
+            mb_total = total_size / (1024 * 1024)
+            print(f"\r📥 Progress: {percent}% ({mb_downloaded:.1f}/{mb_total:.1f} MB)", end="", flush=True)
+    
+    try:
+        urllib.request.urlretrieve(model_url, zip_path, progress_hook)
+        print(f"\n✅ Download completed: {zip_path}")
+        
+        # Extract the model
+        print("📦 Extracting model...")
+        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            zip_ref.extractall(DEFAULT_MODEL_DIR)
+        
+        # Clean up zip file
+        zip_path.unlink()
+        print("✅ Model extracted and ready to use")
+        
+        return model_dir
+        
+    except Exception as e:
+        print(f"\n❌ Failed to download model: {e}")
+        return None
+
+
+def find_or_download_model(model_name="0.5b_stage3"):
+    """Find existing model or download it."""
+    # First check if model exists in cache
+    model_dir = DEFAULT_MODEL_DIR / f"llava-fastvithd_{model_name}"
+    if model_dir.exists():
+        return model_dir
+    
+    # Try to download it
+    print(f"🔍 Model {model_name} not found. Downloading...")
+    return download_model(model_name)
+
+
+def classify_image(model_path, image_file, prompt="What objects do you see in this image?", temperature=0.2):
+    """Classify an image using FastVLM."""
+    
+    # Validate inputs
+    if not Path(model_path).exists():
+        raise FileNotFoundError(f"Model not found at: {model_path}")
+    
+    if not Path(image_file).exists():
+        raise FileNotFoundError(f"Image not found at: {image_file}")
+
+    # Load model
+    disable_torch_init()
+    model_name = get_model_name_from_path(str(model_path))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    print(f"Loading model from: {model_path}")
+    print(f"Using device: {device}")
+    
+    tokenizer, model, image_processor, context_len = load_pretrained_model(
+        str(model_path), None, model_name, device=device
+    )
+
+    # Construct prompt
+    qs = prompt
+    if model.config.mm_use_im_start_end:
+        qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + DEFAULT_IM_END_TOKEN + '\n' + qs
+    else:
+        qs = DEFAULT_IMAGE_TOKEN + '\n' + qs
+    
+    conv = conv_templates["qwen_2"].copy()
+    conv.append_message(conv.roles[0], qs)
+    conv.append_message(conv.roles[1], None)
+    prompt_text = conv.get_prompt()
+
+    # Set the pad token id for generation
+    model.generation_config.pad_token_id = tokenizer.pad_token_id
+
+    # Tokenize prompt
+    input_ids = tokenizer_image_token(prompt_text, tokenizer, IMAGE_TOKEN_INDEX, return_tensors='pt').unsqueeze(0).to(device)
+
+    # Load and preprocess image
+    print(f"Processing image: {image_file}")
+    image = Image.open(image_file).convert('RGB')
+    image_tensor = process_images([image], image_processor, model.config)[0]
+
+    # Run inference
+    print("Running inference...")
+    with torch.inference_mode():
+        output_ids = model.generate(
+            input_ids,
+            images=image_tensor.unsqueeze(0).half() if device == "cuda" else image_tensor.unsqueeze(0),
+            image_sizes=[image.size],
+            do_sample=True if temperature > 0 else False,
+            temperature=temperature,
+            top_p=None,
+            num_beams=1,
+            max_new_tokens=256,
+            use_cache=True
+        )
+
+        outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
+        return outputs
+
+
+def main():
+    parser = argparse.ArgumentParser(description="FastVLM Image Classification Tool")
+    parser.add_argument("--model-path", type=str, help="Path to FastVLM model directory (auto-downloads if not specified)")
+    parser.add_argument("--model", type=str, default="0.5b_stage3", 
+                       help="Model to use/download (0.5b_stage2, 0.5b_stage3, 1.5b_stage2, 1.5b_stage3, 7b_stage2, 7b_stage3)")
+    parser.add_argument("--image-file", type=str, required=True, help="Path to image file")
+    parser.add_argument("--prompt", type=str, default="What objects do you see in this image?", help="Prompt for classification")
+    parser.add_argument("--temperature", type=float, default=0.2, help="Generation temperature")
+    parser.add_argument("--list-models", action="store_true", help="List available models")
+    
+    args = parser.parse_args()
+    
+    if args.list_models:
+        print("Available FastVLM models:")
+        for model_name, url in MODELS.items():
+            print(f"  {model_name}: {url}")
+        print(f"\nModels will be cached in: {DEFAULT_MODEL_DIR}")
+        return
+    
+    # Determine model path
+    if args.model_path:
+        model_path = Path(args.model_path)
+        if not model_path.exists():
+            print(f"❌ Model path does not exist: {model_path}")
+            return 1
+    else:
+        # Auto-download model
+        model_path = find_or_download_model(args.model)
+        if not model_path:
+            print("❌ Failed to get model")
+            return 1
+    
+    try:
+        result = classify_image(str(model_path), args.image_file, args.prompt, args.temperature)
+        print(f"\n🔍 Classification Result:")
+        print(result)
+        
+    except Exception as e:
+        print(f"Error during classification: {e}")
+        print(f"Try: {sys.argv[0]} --list-models")
+        return 1
+
+
+if __name__ == "__main__":
+    main()
