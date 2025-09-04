@@ -27,7 +27,10 @@ import zipfile
 import sys
 import json
 import os
+import tempfile
+import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -124,24 +127,24 @@ def download_model(model_name="0.5b_stage3"):
         return None
 
 
-def ensure_mobileclip_configs():
-    """Ensure MobileClip config files exist for the git-installed package."""
-    try:
-        import llava.model.multimodal_encoder.mobileclip as mobileclip_module
-        config_dir = Path(mobileclip_module.__file__).parent / "configs"
-        
-        # Create configs directory if it doesn't exist
-        config_dir.mkdir(exist_ok=True)
-        
-        # Write mobileclip_l.json if it doesn't exist
-        mobileclip_l_path = config_dir / "mobileclip_l.json"
-        if not mobileclip_l_path.exists():
-            print("📝 Creating missing mobileclip_l config file...")
-            with open(mobileclip_l_path, 'w') as f:
-                json.dump(MOBILECLIP_L_CONFIG, f, indent=2)
-            print(f"✅ Created config at: {mobileclip_l_path}")
-    except Exception as e:
-        print(f"⚠️ Warning: Could not create mobileclip configs: {e}")
+def patch_mobileclip_config():
+    """Monkey-patch the mobileclip config loader to provide missing configs."""
+    import llava.model.multimodal_encoder.mobileclip as mobileclip_module
+    original_load_config = mobileclip_module.load_model_config
+    
+    def patched_load_config(model_name):
+        # Try original loader first
+        try:
+            return original_load_config(model_name)
+        except ValueError as e:
+            # If mobileclip_l is not found, provide our config
+            if "mobileclip_l" in str(e).lower():
+                print("📝 Using embedded mobileclip_l config")
+                return MOBILECLIP_L_CONFIG
+            raise e
+    
+    # Replace the function
+    mobileclip_module.load_model_config = patched_load_config
 
 def find_or_download_model(model_name="0.5b_stage3"):
     """Find existing model or download it."""
@@ -158,8 +161,8 @@ def find_or_download_model(model_name="0.5b_stage3"):
 def classify_image(model_path, image_file, prompt="What objects do you see in this image?", temperature=0.2):
     """Classify an image using FastVLM."""
     
-    # Ensure MobileClip configs exist
-    ensure_mobileclip_configs()
+    # Patch mobileclip config loader
+    patch_mobileclip_config()
     
     # Validate inputs
     if not Path(model_path).exists():
