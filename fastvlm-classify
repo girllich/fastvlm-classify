@@ -13,7 +13,8 @@
 #     "einops==0.6.1",
 #     "einops-exts==0.0.4",
 #     "timm==1.0.15",
-#     "safetensors>=0.4.3"
+#     "safetensors>=0.4.3",
+#     "llava @ git+https://github.com/apple/ml-fastvlm.git@592b4add3c1c8a518e77d95dc6248e76c1dd591f"
 # ]
 # ///
 """
@@ -24,16 +25,12 @@ import argparse
 import urllib.request
 import zipfile
 import sys
+import json
+import os
 from pathlib import Path
 
 import torch
 from PIL import Image
-
-# Add the ml-fastvlm directory to Python path
-SCRIPT_DIR = Path(__file__).parent
-ML_FASTVLM_DIR = SCRIPT_DIR / "ml-fastvlm-backup"
-sys.path.insert(0, str(ML_FASTVLM_DIR))
-
 from llava.utils import disable_torch_init
 from llava.conversation import conv_templates
 from llava.model.builder import load_pretrained_model
@@ -53,6 +50,28 @@ MODELS = {
 
 # Default model cache directory
 DEFAULT_MODEL_DIR = Path.home() / ".cache" / "fastvlm"
+
+# MobileClip config that's missing from the git installation
+MOBILECLIP_L_CONFIG = {
+    "embed_dim": 768,
+    "image_cfg": {
+        "image_size": 1024,
+        "model_name": "fastvithd",
+        "embed_dim": 3072,
+        "patch_size": 64
+    },
+    "text_cfg": {
+        "context_length": 77,
+        "vocab_size": 49408,
+        "dim": 768,
+        "ffn_multiplier_per_layer": 4.0,
+        "n_heads_per_layer": 12,
+        "n_transformer_layers": 12,
+        "norm_layer": "layer_norm_fp32",
+        "causal_masking": False,
+        "model_name": "base"
+    }
+}
 
 
 def download_model(model_name="0.5b_stage3"):
@@ -105,6 +124,25 @@ def download_model(model_name="0.5b_stage3"):
         return None
 
 
+def ensure_mobileclip_configs():
+    """Ensure MobileClip config files exist for the git-installed package."""
+    try:
+        import llava.model.multimodal_encoder.mobileclip as mobileclip_module
+        config_dir = Path(mobileclip_module.__file__).parent / "configs"
+        
+        # Create configs directory if it doesn't exist
+        config_dir.mkdir(exist_ok=True)
+        
+        # Write mobileclip_l.json if it doesn't exist
+        mobileclip_l_path = config_dir / "mobileclip_l.json"
+        if not mobileclip_l_path.exists():
+            print("📝 Creating missing mobileclip_l config file...")
+            with open(mobileclip_l_path, 'w') as f:
+                json.dump(MOBILECLIP_L_CONFIG, f, indent=2)
+            print(f"✅ Created config at: {mobileclip_l_path}")
+    except Exception as e:
+        print(f"⚠️ Warning: Could not create mobileclip configs: {e}")
+
 def find_or_download_model(model_name="0.5b_stage3"):
     """Find existing model or download it."""
     # First check if model exists in cache
@@ -119,6 +157,9 @@ def find_or_download_model(model_name="0.5b_stage3"):
 
 def classify_image(model_path, image_file, prompt="What objects do you see in this image?", temperature=0.2):
     """Classify an image using FastVLM."""
+    
+    # Ensure MobileClip configs exist
+    ensure_mobileclip_configs()
     
     # Validate inputs
     if not Path(model_path).exists():
